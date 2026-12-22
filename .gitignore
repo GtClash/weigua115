@@ -1,0 +1,15 @@
+cookie.json
+tmdb_key.txt
+proxy.txt
+state.json
+*.log
+__pycache__/
+backupload_paused
+inventory*.json
+validate-*.json
+vendor/
+play115-cookie.json
+*.bak-*
+*.tar.gz
+README-review.txt
+README-part*.txt

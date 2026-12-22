@@ -1,0 +1,7 @@
+[Unit]
+Description=inc115 incremental 115 -> Jellyfin scraper (one run)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/inc115/inc115.py
+Nice=10

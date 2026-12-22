@@ -1,0 +1,10 @@
+[Unit]
+Description=play115 local 115 direct-link resolver
+After=network.target
+[Service]
+# 只监听局域网 IP，不要绑公网；PLAY115_BIND 改成你机器的局域网 IP
+Environment=PLAY115_BIND=192.168.1.10
+ExecStart=/usr/bin/python3 /opt/play115-proxy.py
+Restart=unless-stopped
+[Install]
+WantedBy=multi-user.target
