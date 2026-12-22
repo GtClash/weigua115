@@ -13,3 +13,10 @@ play115-cookie.json
 *.tar.gz
 README-review.txt
 README-part*.txt
+*.json.tmp
+inc115.log
+validate-report*.json
+.staging-*/
+jellyfin-backup-*.tar.gz*
+play115_token.txt
+play115.env

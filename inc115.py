@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Incremental 115 -> Jellyfin scraper. Detection-first, never full-scans.
 
-- Runs every 2 minutes for the 「未刮」 inbox (created 2026-12-22 under
-  影视库, cid 见 INBOX_CID): ONE category/get request
+- Runs every 2 minutes for the 「未刮」 inbox (under the library
+  parent folder, cid 见 INBOX_CID): ONE category/get request
   per run (~720 small requests/day) checks the inbox file count;
   empty/unchanged exits silently after that single request, count>0
   scrapes new title folders immediately, classifies by TMDB
@@ -16,20 +16,26 @@
   metadata local-only - nothing is back-uploaded to the inbox root.
   Ambiguous classification / TMDB no match parks
   the folder in the inbox with a log line for the user to decide -
-  never a guessed move. 401/403/429 backs inbox detection off 1h.
+  never a guessed move. Every parked item carries retry_after and is
+  re-listed/re-checked hourly even if the inbox stat never moves, so
+  renaming a parked folder reprocesses it. 401/403/429 backs inbox
+  detection off 1h. A flock process lock makes overlapping timer
+  runs skip. Folders manually classified into a category (local dir
+  exists, no state) are compensated on the sweep: state recorded and
+  local metadata queued for back-upload, not skipped.
 - The parent-folder count check below now runs every 10 min (gated by
   state last_parent_check) plus the 6h full sweep, as the safety net
   for items saved straight into a category. Category/root folder
   update-times do NOT change when
-  a title folder inside changes (实测), and the files
+  a title folder inside changes, and the files
   listing returns no folder size/file-count (fc=0). But the folder
   property API category/get DOES return real count/folder_count for the
-  parent folder (实测). So each run makes ONE category/get request for
+  parent folder. So each run makes ONE category/get request for
   影视库 and compares count+folder_count against the snapshot;
   only a change triggers a full listing of all 9 categories. ~144
   requests/day, new items found within ~10 min. Blind spots: delete-one
   add-one (net zero) and pure renames do not move the counts; the full
-  8-category sweep every 6h is the safety net for those. The old
+  9-category sweep every 6h is the safety net for those. The old
   probe-rotation snapshots are still maintained in state as fallback
   data but no longer drive detection.
 - New folder, or known folder whose update-time changed -> inspect that
@@ -49,22 +55,36 @@
 """
 import json, os, re, sys, time, hashlib, hmac, base64, email.utils, secrets, sqlite3
 import urllib.request, urllib.parse, urllib.error, xml.sax.saxutils as xu
+try:
+    import fcntl  # flock process lock (Linux; systemd deployment)
+except ImportError:  # pragma: no cover - non-POSIX fallback, lock skipped
+    fcntl = None
 
 BASE = "/opt/inc115"
 STATE = os.path.join(BASE, "state.json")
 COOKIE_FILE = os.path.join(BASE, "cookie.json")
 TMDB_KEY_FILE = os.path.join(BASE, "tmdb_key.txt")
-# TMDB (api.themoviedb.org / image.tmdb.org) is not reachable direct from
-# VM102; it must go via the OpenClash mixed proxy. The proxy URL (with auth)
-# lives in this 0600 file, never in code. 115 requests stay DIRECT always.
+# TMDB (api.themoviedb.org / image.tmdb.org) may not be reachable
+# direct; when proxy.txt exists it is used for TMDB only. The proxy
+# URL (with auth) lives in this 0600 file, never in code. 115
+# requests stay DIRECT always.
 TMDB_PROXY_FILE = os.path.join(BASE, "proxy.txt")
 LOG = os.path.join(BASE, "inc115.log")
-# User pause switch for metadata back-upload (2026-12-22: 115 upload OSS
-# PUT 403 server-side outage; user said stop retrying, they will tell us
-# when 115 recovers). While this file exists, process_backupload is a
-# no-op: scraping/probing/enqueue continue, pending queue is kept intact.
-# Resume = delete the file (only on user instruction).
+# Pause switch for metadata back-upload (e.g. during a 115 upload
+# outage). While this file exists, process_backupload is a no-op:
+# scraping/probing/enqueue continue, pending queue is kept intact.
+# Resume = delete the file.
 BACKUPLOAD_PAUSED_FILE = os.path.join(BASE, "backupload_paused")
+LOCK_FILE = os.path.join(BASE, "inc115.lock")
+# Optional play115 auth token for STRM URLs: env PLAY115_TOKEN wins,
+# else this 0600 file. Unset/empty = no token appended (play115 with
+# auth disabled). Never hardcode a token in code or STRM templates.
+PLAY115_TOKEN_FILE = os.path.join(BASE, "play115_token.txt")
+# Parked inbox items are re-listed/re-checked at least this often even
+# when the inbox stat never moves, so a rename (which may change
+# neither count nor tu) is eventually seen and reprocessed.
+PARKED_RETRY_SEC = 3600
+JELLYFIN_DB = "/opt/jellyfin/config/data/jellyfin.db"
 MEDIA = {"movies": "/opt/jellyfin/media/movies", "tvshows": "/opt/jellyfin/media/tvshows"}
 MOVIE_CATS = {"电影", "国语电影"}
 CATS = {  # category name -> cid under 影视库 
@@ -113,13 +133,46 @@ def api115(cid, limit=500, offset=0):
     return b
 
 def listdir(cid):
-    out, off = [], 0
-    while True:
+    """All rows of one 115 directory, paginated and count-checked:
+    the count field must be present, stable across pages and exactly
+    matched by fetched rows (no empty/oversized page, no duplicate
+    row). A silently truncated listing would make new/changed
+    detection miss items, so any mismatch raises instead."""
+    out, seen, total, off = [], set(), None, 0
+    while total is None or len(out) < total:
         b = api115(cid, 500, off)
-        d = b.get("data") or []
+        try:
+            cnt = int(b.get("count"))
+        except (TypeError, ValueError):
+            raise RuntimeError(f"listdir cid={cid}: missing/invalid count {b.get('count')!r}")
+        if cnt < 0:
+            raise RuntimeError(f"listdir cid={cid}: negative count {cnt}")
+        if total is None:
+            total = cnt
+        elif cnt != total:
+            raise RuntimeError(f"listdir cid={cid}: count changed {total}->{cnt}")
+        d = b.get("data")
+        if not isinstance(d, list):
+            raise RuntimeError(f"listdir cid={cid}: data is not a list")
+        if len(d) > 500:
+            raise RuntimeError(f"listdir cid={cid}: oversized page {len(d)}")
+        if not d and len(out) < total:
+            raise RuntimeError(
+                f"listdir cid={cid}: empty page at off={off} fetched={len(out)} total={total}")
+        for i in d:
+            key = ("fid", str(i.get("fid"))) if i.get("fid") else \
+                  ("cid", str(i.get("cid"))) if i.get("cid") else None
+            if key is not None:
+                if key in seen:
+                    raise RuntimeError(f"listdir cid={cid}: duplicate row {key}")
+                seen.add(key)
         out += d
-        if len(d) < 500: return out
+        if len(out) > total:
+            raise RuntimeError(f"listdir cid={cid}: fetched {len(out)} > count {total}")
         off += len(d)
+    if len(out) != total:
+        raise RuntimeError(f"listdir cid={cid}: fetched {len(out)} != count {total}")
+    return out
 
 def known_pickcodes():
     pcs = set()
@@ -136,8 +189,7 @@ def known_pickcodes():
 def filter_ignored(videos, state, where):
     """Drop user-ignored pickcodes (state ignored_pickcodes: pc -> info).
     For versions the user deleted locally but that may reappear on 115
-    (e.g. recycle-bin restore): never re-scrape them. 2026-12-22:
-    《我不是大师》HDR Vivid 版 24 集，用户只留臻彩版。"""
+    (e.g. recycle-bin restore): never re-scrape them."""
     ignored = set(state.get("ignored_pickcodes") or {})
     if not ignored:
         return videos
@@ -158,9 +210,19 @@ def load_state():
     return {"folders": {}, "baseline_done": False}
 
 def save_state(s):
+    # 0600: state holds pickcodes/queue metadata, treat as private.
     tmp = STATE + ".tmp"
-    with open(tmp, "w") as f: json.dump(s, f, ensure_ascii=False, indent=1)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(s, f, ensure_ascii=False, indent=1)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
     os.replace(tmp, STATE)
+    os.chmod(STATE, 0o600)
 
 # ---------- TMDB scraping (only when key present) ----------
 def tmdb_key():
@@ -171,8 +233,8 @@ def tmdb_key():
 
 _tmdb_opener = None
 def tmdb_opener():
-    """Opener for TMDB API + image.tmdb.org: via OpenClash proxy if the
-    0600 proxy file exists, else direct (fallback, expected to fail)."""
+    """Opener for TMDB API + image.tmdb.org: via the configured proxy
+    if the 0600 proxy file exists, else direct."""
     global _tmdb_opener
     if _tmdb_opener is None:
         proxy = ""
@@ -192,6 +254,23 @@ def tmdb(path, key, **params):
     with tmdb_opener().open(r, timeout=30) as x: return json.loads(x.read())
 
 def esc(s): return xu.escape(str(s or ""))
+
+def safe_component(name):
+    """One local path component from untrusted remote/TMDB text:
+    separators and control chars become '_', '.'/'..' rejected."""
+    n = re.sub(r"[/\\\x00-\x1f]", "_", str(name or "")).strip()
+    if n in ("", ".", ".."):
+        raise RuntimeError(f"unsafe path component: {name!r}")
+    return n
+
+def safe_join(root, *parts):
+    """Join under root and verify the real path stays inside root
+    (symlinks included); raise otherwise."""
+    root_r = os.path.realpath(root)
+    dest = os.path.realpath(os.path.join(root_r, *parts))
+    if dest != root_r and not dest.startswith(root_r + os.sep):
+        raise RuntimeError(f"path escapes media root: {dest}")
+    return dest
 
 def parse_title(folder):
     m = re.search(r"^(.*?)[\s\.\(（]*((?:19|20)\d{2})", folder)
@@ -241,12 +320,24 @@ def download_clearlogo(kind, tmdb_id, dest, key):
     except Exception as e:
         log("  clearlogo FAILED (continuing):", type(e).__name__, e)
 
-def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False):
+_play115_token = None
+def play115_token():
+    """Optional STRM auth token (env PLAY115_TOKEN, else 0600 file).
+    Cached per run; empty string means play115 auth is off."""
+    global _play115_token
+    if _play115_token is None:
+        _play115_token = os.environ.get("PLAY115_TOKEN", "").strip()
+        if not _play115_token and os.path.exists(PLAY115_TOKEN_FILE):
+            _play115_token = open(PLAY115_TOKEN_FILE).read().strip()
+    return _play115_token
+
+def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False,
+                  dest_override=None):
     """videos: list of 115 file dicts. Writes STRM/NFO/poster into media dir.
     kind_hint ('movie'/'tv') overrides the category-based guess (inbox).
     bare=True: folder_item is a loose video file, so the local dest is
-    the scraped title 「片名 (年份)」, not the raw filename (2026-12-22:
-    某部电影裸文件本地文件夹名带 .mp4 后缀)."""
+    the scraped title 「片名 (年份)」, not the raw filename (which would
+    leave a .mp4-style suffix in the local folder name)."""
     is_movie = (kind_hint == "movie") if kind_hint else cat in MOVIE_CATS
     title, year = parse_title(folder_item["n"])
     kind = "movie" if is_movie else "tv"
@@ -264,14 +355,23 @@ def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False):
     name = det.get("title") or det.get("name") or title
     date = det.get("release_date") or det.get("first_air_date") or ""
     yr = date[:4] or (str(year) if year else "")
-    disp = f"{name} ({yr})" if yr else name
+    disp = safe_component(f"{name} ({yr})" if yr else name)
     dest_root = MEDIA["movies" if is_movie else "tvshows"]
     # Title folders mirror the 115 folder name; bare files use the
     # scraped title so episodes of one show share one local folder.
-    dest = os.path.join(dest_root, disp if bare else folder_item["n"])
+    # dest_override: reprocessing a renamed parked item reuses its
+    # existing local folder instead of orphaning it with a duplicate.
+    if dest_override:
+        dest = os.path.realpath(dest_override)
+        if not any(dest.startswith(os.path.realpath(r) + os.sep)
+                   for r in MEDIA.values()):
+            raise RuntimeError(f"dest_override outside media roots: {dest}")
+    else:
+        dest = safe_join(dest_root,
+                         safe_component(disp if bare else folder_item["n"]))
     os.makedirs(dest, exist_ok=True)
     def actor_xml(cname, role=None, profile=None, typ=None):
-        thumb = (f"<thumb>https://image.tmdb.org/t/p/original{profile}</thumb>"
+        thumb = (f"<thumb>https://image.tmdb.org/t/p/original{esc(profile)}</thumb>"
                  if profile else "")
         return (f"  <actor><name>{esc(cname)}</name>"
                 + (f"<role>{esc(role)}</role>" if role else "")
@@ -355,7 +455,7 @@ def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False):
         meta.append(disp + ".nfo")
     else:
         # Never overwrite an existing tvshow.nfo: manual edits live there
-        # (e.g. 2026-12-22 avatar backfill wrote actor thumbs TMDB lacks),
+        # (e.g. hand-added actor thumbs TMDB lacks),
         # and the 6h full-rescan fallback re-scrapes already-ingested
         # shows, which used to clobber them. Only a missing/empty file
         # (first scrape, or a truncated leftover) gets written. The file
@@ -400,7 +500,7 @@ def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False):
             base = disp
         else:
             # Episode identity: S01E01, 第1集, or bare E01/EP01 (season 1
-            # assumed; 实测 某部剧 files are ...2018.E01...,
+            # assumed; files named like ...2018.E01... exist,
             # which the SxxExx-only pattern missed, silently skipping
             # episode NFO season/episode tags, thumbs and season poster).
             m = re.search(r"[Ss](\d{1,2})[Ee](\d{1,3})", fn)
@@ -411,7 +511,7 @@ def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False):
                      or re.search(r"(?<![A-Za-z0-9])[Ee][Pp]?\.?\s?(\d{1,3})(?!\d)", fn))
                 if m: base = f"{disp} S01E{int(m.group(1)):02d}"
                 else:
-                    base = f"{disp} {os.path.splitext(fn)[0]}"
+                    base = safe_component(f"{disp} {os.path.splitext(fn)[0]}")
                     log("  WARNING no episode number parsed from", fn,
                         "- thumbs/season poster will skip this file")
             ep_nfo = os.path.join(dest, base + ".nfo")
@@ -432,9 +532,12 @@ def scrape_folder(cat, folder_item, videos, key, kind_hint=None, bare=False):
                "/play115/{pc}/{fid}/{sha}/{size}/{name}").format(
             pc=v["pc"], fid=v.get("fid", ""), sha=(v.get("sha") or "").upper(),
             size=v.get("s", 0), name=urllib.parse.quote(fn))
+        token = play115_token()
+        if token:  # play115 query auth; must match play115-proxy.py
+            url += "?token=" + urllib.parse.quote(token, safe="")
         if os.path.exists(strm):
             # Existing STRM is not proof of a current pickcode: 115 can
-            # rotate pickcodes in place (实测).
+            # rotate pickcodes in place.
             # The changed pickcode lands here as a "new video" (not in
             # known_pc); skipping on file existence left the STRM
             # pointing at the dead pickcode forever (strm+ 0 every run).
@@ -536,13 +639,11 @@ def download_episode_thumbs(tmdb_id, dest, ep_info, key):
     return out
 
 # ---------- metadata back-upload to 115 ----------
-# Upload machinery from backupload115.py / pilot115_upload.py. py115 is
-# vendored under /opt/inc115/vendor (copied from /tmp/py115venv, which
-# does not survive reboot); fall back to the venv path if present.
-for _p in ("/opt/inc115/vendor",
-           "/tmp/py115venv/lib/python3.13/site-packages"):
-    if os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+# Metadata back-upload machinery. py115 is a runtime dependency
+# installed by the user into /opt/inc115/vendor (pip --target, see
+# README step 5); it is not part of this repository.
+if os.path.isdir("/opt/inc115/vendor") and "/opt/inc115/vendor" not in sys.path:
+    sys.path.insert(0, "/opt/inc115/vendor")
 
 META_EXT = (".nfo", ".jpg", ".png")
 _up_cp = None
@@ -691,7 +792,9 @@ def enqueue_backupload(state, top, parent_cid, dest, meta_names):
     for name in dict.fromkeys(meta_names):  # dedupe, keep order
         if not name.lower().endswith(META_EXT):
             continue
-        local = os.path.join(dest, name)
+        if name != os.path.basename(name) or name in (".", ".."):
+            continue  # metadata names are plain filenames, never paths
+        local = safe_join(dest, name)
         if not os.path.isfile(local):
             continue
         size = os.path.getsize(local)
@@ -709,6 +812,28 @@ def enqueue_backupload(state, top, parent_cid, dest, meta_names):
         log("backupload queued", queued, "files for", top)
         save_state(state)
     return queued
+
+def local_dest_for(cat, name):
+    """Existing local title folder for a 115 folder name, or None.
+    Category kind picks the preferred root; the other root is checked
+    too (manual classification may not match the category guess)."""
+    roots = ([MEDIA["movies"], MEDIA["tvshows"]] if cat in MOVIE_CATS
+             else [MEDIA["tvshows"], MEDIA["movies"]])
+    for root in roots:
+        dest = os.path.join(root, name)
+        if os.path.isdir(dest):
+            return dest
+    return None
+
+def local_meta_names(dest):
+    """Metadata filenames present in a local title folder (top level),
+    for back-upload compensation when state never recorded them."""
+    try:
+        return sorted(f for f in os.listdir(dest)
+                      if f.lower().endswith(META_EXT)
+                      and os.path.isfile(os.path.join(dest, f)))
+    except OSError:
+        return []
 
 def process_backupload(state, quiet_backoff=False):
     """Drain the pending queue, grouped by 115 folder. Listing first:
@@ -884,14 +1009,13 @@ def snapshot_from_listing(items):
     top = items[0] if items else {}
     return {"count": len(items), "top": top.get("n"), "tu": top.get("tu")}
 
-# ---------- 「未刮」 inbox (2026-12-22) ----------
-# Classification mapping into the 9 categories, inferred from their
-# current contents (实测):
-#   纪录片   genre Documentary(99), movie or TV (荒野求生)
-#   综艺     TV genre Reality(10764)/Talk(10767) (花儿与少年)
-#   动漫     TV genre Animation(16) (日漫/国漫; animated MOVIES
-#            follow the movie rule instead - 千与千寻 sits in 电影)
-#   TVB 剧集 ALL HK TV dramas (user rule 2026-12-22: 港剧统一放进 TVB):
+# ---------- 「未刮」 inbox ----------
+# Classification mapping into the 9 categories:
+#   纪录片   genre Documentary(99), movie or TV
+#   综艺     TV genre Reality(10764)/Talk(10767)
+#   动漫     TV genre Animation(16) (animated MOVIES follow the
+#            movie rule instead)
+#   TVB 剧集 ALL HK TV dramas (港剧统一放进 TVB):
 #            TMDB network TVB, OR origin_country contains HK, OR
 #            original_language cn (Cantonese), OR (origin_country empty
 #            and production countries contain HK with zh/cn language).
@@ -1017,17 +1141,30 @@ def ensure_title_folder(cat, disp):
 def jellyfin_notify(dest):
     """Ask Jellyfin to scan just this folder (realtime monitor is off).
     Temp API key inserted into jellyfin.db, used once, deleted - same
-    pattern as the one-off refresh scripts. Failure only logs."""
+    pattern as the one-off refresh scripts. Deletion is VERIFIED by
+    re-querying ApiKeys; a key that survives (or a stale key left by a
+    crashed run) raises a grep-able ALERT log line, since a leaked
+    temp key is a live Jellyfin credential. Failure only logs."""
     path = dest.replace("/opt/jellyfin/media", "/media", 1)
     token = secrets.token_hex(16)
+    db = JELLYFIN_DB
     key_id = None
     try:
-        con = sqlite3.connect("/opt/jellyfin/config/data/jellyfin.db", timeout=30)
-        cur = con.execute(
-            "INSERT INTO ApiKeys (DateCreated, DateLastActivity, Name, AccessToken) "
-            "VALUES (datetime('now'), datetime('now'), 'inc115-notify', ?)", (token,))
-        key_id = cur.lastrowid
-        con.commit(); con.close()
+        con = sqlite3.connect(db, timeout=30)
+        try:
+            # flock guarantees no concurrent inc115, so any pre-existing
+            # inc115-notify key is a leak from a crashed/killed run.
+            stale = con.execute(
+                "DELETE FROM ApiKeys WHERE Name='inc115-notify'").rowcount
+            if stale:
+                log("  ALERT jellyfin stale temp key(s) cleaned:", stale)
+            cur = con.execute(
+                "INSERT INTO ApiKeys (DateCreated, DateLastActivity, Name, AccessToken) "
+                "VALUES (datetime('now'), datetime('now'), 'inc115-notify', ?)", (token,))
+            key_id = cur.lastrowid
+            con.commit()
+        finally:
+            con.close()
         body = json.dumps({"Updates": [{"Path": path, "UpdateType": "Created"}]}).encode()
         req = urllib.request.Request(
             "http://127.0.0.1:8096/Library/Media/Updated", data=body, method="POST",
@@ -1038,15 +1175,44 @@ def jellyfin_notify(dest):
     except Exception as e:
         log("  jellyfin notify FAILED (continuing):", type(e).__name__, e)
     finally:
-        if key_id is not None:
+        # Delete by id AND token (covers insert-succeeded/commit-failed),
+        # then verify absence; retry once before alerting.
+        for attempt in (1, 2):
             try:
-                con = sqlite3.connect("/opt/jellyfin/config/data/jellyfin.db", timeout=30)
-                con.execute("DELETE FROM ApiKeys WHERE Id=?", (key_id,))
-                con.commit(); con.close()
+                con = sqlite3.connect(db, timeout=30)
+                try:
+                    con.execute(
+                        "DELETE FROM ApiKeys WHERE Id=? OR AccessToken=?",
+                        (key_id, token))
+                    con.commit()
+                    left = con.execute(
+                        "SELECT COUNT(*) FROM ApiKeys "
+                        "WHERE Id=? OR AccessToken=?",
+                        (key_id, token)).fetchone()[0]
+                finally:
+                    con.close()
             except Exception as e:
-                log("  jellyfin temp key delete FAILED:", type(e).__name__, e)
+                left = -1
+                log("  jellyfin temp key delete FAILED (attempt", attempt,
+                    "):", type(e).__name__, e)
+            if left == 0:
+                break
+            if attempt == 2:
+                log("  ALERT jellyfin temp key NOT deleted (rows left",
+                    left, "key_id", key_id,
+                    ") - revoke it in Jellyfin dashboard/API keys NOW")
 
 _EP_RE = re.compile(r"[Ss]\d{1,2}[Ee]\d{1,3}|第\s*\d+\s*集|(?<![A-Za-z0-9])[Ee][Pp]?\.?\s?\d{1,3}(?!\d)")
+
+def park_inbox(state, iid, entry, retry_sec=PARKED_RETRY_SEC):
+    """Park an inbox item WITH a retry_after deadline: every parked
+    item is periodically re-listed/re-checked even if the inbox stat
+    never changes, so a rename or a TMDB-side fix is picked up instead
+    of the item being skipped forever. Returns the stored entry."""
+    entry = dict(entry)
+    entry["retry_after"] = int(time.time()) + retry_sec
+    state.setdefault("inbox_parked", {})[iid] = entry
+    return entry
 
 def inbox_check(state):
     """2-minute inbox detection: 1 category/get request when empty or
@@ -1063,15 +1229,36 @@ def inbox_check(state):
         return "limit"
     parked = state.setdefault("inbox_parked", {})
     scraped = state.setdefault("inbox_scraped", {})  # move pending, no rescrape
+    # Legacy parked entries (pre-retry_after) were skipped forever when
+    # tu/count matched. Arm them due-now: one re-list/re-check, then
+    # every park path below re-arms a future retry_after.
+    legacy = [v for v in parked.values() if not v.get("retry_after")]
+    if legacy:
+        for v in legacy:
+            v["retry_after"] = now
+        save_state(state)
+        log("inbox parked legacy entries armed for recheck:", len(legacy))
     move_due = [cid for cid, v in scraped.items() if now >= v.get("next_try", 0)]
     retry_due = any(v.get("retry_after") and now >= v["retry_after"]
                     for v in parked.values())
-    if stat["count"] == 0:
+    if stat["count"] == 0 and not move_due:
         if state.get("inbox_stat", {}).get("count") != 0:
             log("inbox empty", stat)
+        if parked and retry_due:
+            # Parked items vanished from the inbox (manually classified
+            # or deleted). Keep the entries for the main sweep's
+            # compensation (it pops them by cid); just re-arm so this
+            # branch does not spin, and let absent-cleanup age them out.
+            for v in parked.values():
+                v["retry_after"] = now + PARKED_RETRY_SEC
+                v.setdefault("absent_since", now)
+            log("inbox empty but parked entries kept for compensation:",
+                len(parked))
         state["inbox_stat"] = stat
         save_state(state)
         return None
+    # count==0 but moves pending: fall through, retry moves first;
+    # the listing loop below then simply finds nothing new.
     if stat == state.get("inbox_stat") and not move_due and not retry_due:
         return None  # parked items sitting unchanged; already logged
     log("inbox check", stat, "parked", len(parked), "move-pending", len(scraped))
@@ -1119,57 +1306,90 @@ def inbox_check(state):
                 log("inbox move retry FAILED (kept, retry in 10min):",
                     v["name"], type(e).__name__, e)
             save_state(state)
+        seen_iids = set()
         for item in listdir(INBOX_CID):
             is_folder = str(item.get("fc")) == "0"
             name, tu = item["n"], item.get("tu")
             iid = str(item["cid"]) if is_folder else str(item.get("fid"))
+            seen_iids.add(iid)
             if iid in scraped:
                 continue  # move pending; handled above / waiting backoff
             p = parked.get(iid)
-            if p and p.get("tu") == tu and p.get("count") == stat["count"] \
+            if p:
+                p.pop("absent_since", None)
+            # A rename may move neither stat nor tu; the periodic
+            # retry_after re-list is what surfaces it, and a changed
+            # name always reprocesses (never skipped as "unchanged").
+            renamed = bool(p and p.get("name") and p["name"] != name)
+            if renamed:
+                log("inbox parked renamed, reprocessing:",
+                    p["name"], "->", name)
+            if p and not renamed and p.get("tu") == tu \
+                    and p.get("count") == stat["count"] \
                     and now < p.get("retry_after", 0):
                 continue
-            if p and p.get("tu") == tu and p.get("count") == stat["count"] \
-                    and not p.get("retry_after"):
-                continue
+            # retry due / changed / renamed: fall through and
+            # re-evaluate; every park path below re-arms retry_after,
+            # so a still-parked item is re-listed hourly, not every run.
             if not is_folder and os.path.splitext(name)[1].lower() not in VIDEO_EXT:
                 continue  # stray non-video file: leave, do not park-spam
             videos = collect_videos(item["cid"]) if is_folder else [item]
             if known_pc is None:
                 known_pc = known_pickcodes()
-            new_videos = filter_ignored(
-                [v for v in videos if v.get("pc") not in known_pc], state, "inbox")
-            if not new_videos:
-                if p and p.get("info"):
-                    p.update(tu=tu, count=stat["count"])  # still parked, silent
-                else:
-                    reason = "无视频文件" if not videos else "已入库/无新视频"
-                    parked[iid] = {"name": name, "tu": tu, "count": stat["count"],
-                                   "reason": reason}
+            all_videos = filter_ignored(videos, state, "inbox")
+            new_videos = [v for v in all_videos
+                          if v.get("pc") not in known_pc]
+            # Renamed already-scraped item: pickcodes are all known,
+            # but the new name may match/classify now - force a
+            # re-scrape over all its videos (dest reused, see below).
+            force = renamed and bool(all_videos) and not new_videos
+            if not new_videos and not force:
+                reason = "无视频文件" if not videos else "已入库/无新视频"
+                entry = dict(p or {})
+                entry.update(name=name, tu=tu, count=stat["count"])
+                if not entry.get("info"):
+                    entry["reason"] = reason
+                park_inbox(state, iid, entry)
+                if not p:
                     log("inbox parked", name, "-", reason, "(留未刮等用户定)")
                 save_state(state)
                 continue
             if not key:
-                log("inbox SKIP scrape: TMDB key missing -", name)
+                # Park with retry_after so adding the key later is
+                # picked up even if the inbox count never changes.
+                entry = dict(p or {})
+                entry.update(name=name, tu=tu, count=stat["count"],
+                             reason="TMDB key missing, waiting")
+                park_inbox(state, iid, entry, retry_sec=600)
+                log("inbox parked (TMDB key missing, retry in 10min) -", name)
+                save_state(state)
                 continue
-            kind_hint = "tv" if (len(new_videos) >= 2 or
-                                 any(_EP_RE.search(v["n"]) for v in new_videos)) else "movie"
-            log("inbox candidate", name, "kind", kind_hint, "new videos", len(new_videos))
+            scrape_videos = new_videos or all_videos
+            kind_hint = "tv" if (len(scrape_videos) >= 2 or
+                                 any(_EP_RE.search(v["n"]) for v in scrape_videos)) else "movie"
+            log("inbox candidate", name, "kind", kind_hint,
+                "new videos", len(new_videos),
+                "(renamed re-scrape)" if force else "")
             try:
-                result = scrape_folder(INBOX_NAME, item, new_videos, key,
-                                       kind_hint=kind_hint,
-                                       bare=not is_folder)
+                result = scrape_folder(
+                    INBOX_NAME, item, scrape_videos, key,
+                    kind_hint=kind_hint, bare=not is_folder,
+                    dest_override=(p.get("dest") if renamed and p else None))
             except LimitError:
                 raise
             except Exception as e:
+                # Preserve prior dest/meta/info (renamed re-scrape):
+                # the old scrape is still valid local state.
+                entry = dict(p or {})
+                entry.update(name=name, tu=tu, count=stat["count"])
                 if "TMDB no match" in str(e):
-                    parked[iid] = {"name": name, "tu": tu, "count": stat["count"],
-                                   "reason": f"TMDB无匹配: {e}"}
+                    entry["reason"] = f"TMDB无匹配: {e}"
+                    park_inbox(state, iid, entry)
                     log("inbox parked", name, "- TMDB无匹配 (留未刮等用户定)")
                 else:
-                    parked[iid] = {"name": name, "tu": tu, "count": stat["count"],
-                                   "reason": f"刮削失败待重试: {type(e).__name__} {e}",
-                                   "retry_after": now + 1800}
+                    entry["reason"] = \
+                        f"刮削失败待重试: {type(e).__name__} {e}"
+                    park_inbox(state, iid, entry, retry_sec=1800)
                     log("inbox scrape FAILED (retry after 30min):", name,
                         type(e).__name__, e)
                 save_state(state)
@@ -1185,17 +1405,18 @@ def inbox_check(state):
                 # back-upload to the inbox root (it would scatter
                 # poster/nfo among unprocessed arrivals, and there is
                 # no title folder to hold it yet).
-                parked[iid] = {"name": name, "tu": tu, "count": stat["count"],
-                               "reason": why, "info": result["info"],
-                               "dest": result["dest"], "disp": result["disp"],
-                               "meta": result["meta"]}
+                park_inbox(state, iid,
+                           {"name": name, "tu": tu, "count": stat["count"],
+                            "reason": why, "info": result["info"],
+                            "dest": result["dest"], "disp": result["disp"],
+                            "meta": result["meta"]})
                 log("inbox parked", name, "-", why, "(已刮入库, 留未刮等用户定分类)")
                 save_state(state)
                 continue
             # Bare file: create/reuse its 「片名 (年份)」 subfolder in
             # the target category BEFORE moving, so the video and its
             # back-uploaded metadata land inside it - never loose in
-            # the category root (2026-12-22 某部电影).
+            # the category root.
             dest_cid, dest_tu = CATS[target], None
             pending_entry = {"name": name, "target": target, "tu": tu,
                              "is_folder": is_folder, "next_try": now + 600,
@@ -1234,6 +1455,20 @@ def inbox_check(state):
                                    result["dest"], result["meta"])
             parked.pop(iid, None)
             save_state(state)
+        # Parked items absent from this listing were manually
+        # classified/deleted. Keep them a day for the main sweep's
+        # compensation (pops by cid); after that drop, so a deleted
+        # item does not trigger hourly re-lists forever.
+        for iid in list(parked):
+            if iid in seen_iids or iid in scraped:
+                continue
+            v = parked[iid]
+            v.setdefault("absent_since", now)
+            if now - v["absent_since"] >= 24 * 3600:
+                log("inbox parked absent >24h, dropping:",
+                    v.get("name"), iid)
+                del parked[iid]
+        save_state(state)
     except LimitError as e:
         state["inbox_backoff_until"] = int(time.time()) + 3600
         save_state(state)
@@ -1249,8 +1484,31 @@ def inbox_check(state):
     save_state(state)
     return None
 
+_lock_fd = None
+def acquire_lock():
+    """Non-blocking flock: timer runs every 2 min but a scrape/
+    back-upload run can exceed that; a second instance must skip
+    rather than double-scrape/double-upload against shared state.
+    The fd stays open for the process lifetime (lock released on
+    exit, crash included). Returns False if another instance holds it."""
+    global _lock_fd
+    if fcntl is None:
+        log("WARNING flock unavailable on this platform, no process lock")
+        return True
+    _lock_fd = open(LOCK_FILE, "a+")
+    try:
+        fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("another inc115 instance is running, skipping this run")
+        return False
+    _lock_fd.seek(0); _lock_fd.truncate()
+    _lock_fd.write(str(os.getpid()) + "\n"); _lock_fd.flush()
+    return True
+
 def main():
     os.makedirs(BASE, exist_ok=True)
+    if not acquire_lock():
+        return 0
     state = load_state()
     state.setdefault("inbox_cid", INBOX_CID)
     cats = list(CATS.items())
@@ -1300,7 +1558,7 @@ def main():
         "; known strm pickcodes", len(known_pc), "media folders", len(local_folders),
         "tmdb_key", "present" if tmdb_key() else "MISSING",
         "tmdb_proxy", "present" if os.path.exists(TMDB_PROXY_FILE) else "MISSING")
-    new_items, changed = [], []
+    new_items, changed, compensate = [], [], set()
     # Snapshot each candidate's previous state entry before overwriting it,
     # so a failed/unprocessed candidate can be rolled back and retried next
     # run (popping alone would lose "changed" folders that already exist in
@@ -1314,7 +1572,7 @@ def main():
         prev = state["folders"].setdefault(cat, {})
         # Bare videos saved straight into a category root are never
         # scraped by the main sweep (folders only) - warn once per
-        # file instead of silently skipping (2026-12-22). They belong
+        # file instead of silently skipping. They belong
         # in 「未刮」 or a title folder.
         bare_now = set()
         for i in items:
@@ -1332,6 +1590,18 @@ def main():
             if name not in prev and name not in local_folders:
                 new_items.append((cat, i))
                 old_prev[(cat, name)] = None
+            elif name not in prev and name in local_folders:
+                # Local folder exists but classification state was
+                # never built (manually classified out of the inbox,
+                # or state lost): do NOT skip on directory existence
+                # alone. Candidate for compensation - scrape any new
+                # videos, else enqueue existing local metadata for
+                # back-upload and record the folder in state.
+                changed.append((cat, i))
+                compensate.add((cat, name))
+                old_prev[(cat, name)] = None
+                log("compensation candidate (local exists, no state):",
+                    cat, name)
             elif name in prev and prev[name].get("tu") != tu:
                 changed.append((cat, i))
                 old_prev[(cat, name)] = dict(prev[name])
@@ -1350,6 +1620,15 @@ def main():
         except LimitError as e:
             log("countcheck baseline snapshot STOP (115 limit/auth):", e)
         save_state(state)
+        # Compensation candidates are not absorbed by the baseline:
+        # roll their state back so the next sweep compensates them
+        # (back-upload enqueue) instead of marking them processed.
+        for cat, name in compensate:
+            state["folders"].get(cat, {}).pop(name, None)
+        if compensate:
+            log("baseline: compensation deferred to next sweep:",
+                len(compensate))
+            save_state(state)
         log("baseline established; treating existing folders as processed, new:", len(new_items))
         # On first run, folders already in Jellyfin are not new; anything else is reported, not scraped.
         for cat, i in new_items: log("BASELINE-UNMATCHED (report only)", cat, i["n"])
@@ -1367,6 +1646,7 @@ def main():
         else:
             state["folders"][cat][i["n"]] = old
 
+    parked_by_cid = state.get("inbox_parked") or {}
     for idx, (cat, i) in enumerate(targets):
         log("candidate", cat, i["n"])
         fkey = f"{cat}/{i['n']}/{i.get('tu')}"
@@ -1376,6 +1656,28 @@ def main():
                 state, f"{cat}/{i['n']}")
             log("  new videos", len(videos))
             if not videos:
+                # Compensation: already ingested (all pickcodes known)
+                # but classification/back-upload state may never have
+                # been built (manual classification). Enqueue the
+                # local metadata idempotently (done-sha/pending are
+                # skipped; landed copies reconcile without re-upload)
+                # and clear any parked entry for this cid. State
+                # prev[] was already recorded above.
+                p_entry = parked_by_cid.get(str(i["cid"])) or {}
+                dest = p_entry.get("dest") or local_dest_for(cat, i["n"])
+                meta = local_meta_names(dest) if dest else []
+                if dest and meta:
+                    queued = enqueue_backupload(
+                        state, i["n"], i["cid"], dest, meta)
+                    log("  compensation backupload queued", queued,
+                        "of", len(meta), "local metadata for", cat, i["n"])
+                elif (cat, i["n"]) in compensate:
+                    log("  WARNING compensation: no local metadata found",
+                        "for", cat, i["n"], "dest", dest)
+                if str(i["cid"]) in parked_by_cid:
+                    del parked_by_cid[str(i["cid"])]
+                    log("  compensation cleared parked entry", i["n"])
+                    save_state(state)
                 failures.pop(fkey, None)
                 continue
             if not key:
@@ -1389,6 +1691,10 @@ def main():
             jellyfin_notify(result["dest"])
             enqueue_backupload(state, i["n"], i["cid"],
                                result["dest"], result["meta"])
+            if str(i["cid"]) in parked_by_cid:
+                del parked_by_cid[str(i["cid"])]
+                log("  cleared parked entry after scrape", i["n"])
+                save_state(state)
             failures.pop(fkey, None)
         except LimitError:
             # 115 limit/auth: stop the whole run, but roll back this and all

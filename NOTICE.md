@@ -1,9 +1,9 @@
 # 出处与第三方声明 / Attribution
 
-本仓库自研代码（inc115.py、play115-proxy.py、validate115.py、
+本仓库全部代码与文档（inc115.py、play115-proxy.py、validate115.py、
 inventory115.py、backup-jellyfin.sh、文档）以 MIT 许可证发布，
-见 LICENSE。play115-proxy.py 内嵌的第三方代码同为 MIT（见下
-p115rsacipher 条目），其原版权声明保留在文件头。
+见 LICENSE。本仓库不包含任何第三方源代码；py115 与
+p115rsacipher 都是运行时依赖，由使用者自行安装（见下）。
 
 以下第三方项目是本方案的组成部分、依赖或灵感来源，各自遵循其
 自身许可证。除特别注明外，本仓库不包含它们的源代码，
@@ -18,12 +18,15 @@ p115rsacipher 条目），其原版权声明保留在文件头。
 - **Jellyfin**（GPL-2.0）— 媒体服务器（仅集成调用，不包含其
   源代码；版权归 Jellyfin 贡献者所有）：
   https://github.com/jellyfin/jellyfin
-- **py115**（deadblue，MIT）— 115 上传协议实现，inc115 回传
-  上传的运行时依赖（使用者自行安装到 vendor 目录，
+- **py115**（deadblue，MIT，锁定 0.1.1）— 115 上传协议实现，
+  inc115 回传上传的运行时依赖（使用者自行安装到 vendor 目录，
   本仓库不包含其代码）：https://github.com/deadblue/py115
-- **p115rsacipher**（ChenyangGao，MIT）— play115-proxy.py
-  内嵌了其 115 RSA 加解密实现（实际复制的代码，MIT 授权，
-  原作者与出处声明保留在 play115-proxy.py 文件头）：
+- **p115rsacipher**（ChenyangGao）— 115 RSA 加解密实现，
+  play115-proxy.py 的运行时依赖（使用者自行 pip 安装到
+  /opt/play115-vendor，本仓库不包含其代码、不对其重新授权）。
+  注意上游许可标注不一致：PyPI 与模块 pyproject.toml 标 MIT，
+  但上游模块目录的 LICENSE 文件为 GPL-3.0；安装使用前请自行
+  向上游确认授权，或按更严格的条款处理：
   PyPI https://pypi.org/project/p115rsacipher/ ；
   上游源码（p115client 仓库的 p115rsacipher 模块）：
   https://github.com/ChenyangGao/p115client/tree/main/modules/p115rsacipher

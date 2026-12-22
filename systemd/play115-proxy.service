@@ -4,7 +4,30 @@ After=network.target
 [Service]
 # 只监听局域网 IP，不要绑公网；PLAY115_BIND 改成你机器的局域网 IP
 Environment=PLAY115_BIND=192.168.1.10
+# 鉴权（强烈建议）：设 PLAY115_TOKEN 后请求必须带 token。STRM 是纯 URL、
+# 带不了 header，所以生成 STRM 时要在 URL 后加 ?token=<你的token>
+# （已生成的旧 STRM 没带 token 会 401，需重新生成）；非 STRM 客户端也
+# 可用 X-Play115-Token / Authorization: Bearer header。token 别直接写在
+# unit 里（unit 常被贴出来求助），放 0600 的 EnvironmentFile：
+#   /etc/play115.env 内容一行：PLAY115_TOKEN=换成一长串随机字符
+#EnvironmentFile=/etc/play115.env
+# 未设 token 时服务无鉴权、启动会打印警告：能连到这个端口的人都能凭
+# pickcode 播你 115 账号里的文件，只在完全可信的局域网才可这样跑。
+# 可选调参：PLAY115_MAX_CONCURRENT（默认16）、PLAY115_CACHE_MAX（512）、
+# PLAY115_COOLDOWN（401/403/429 后冷却秒数，默认300）
+# 非 root 专用用户运行（先 useradd --system play115，cookie 属主改 play115 600）
+User=play115
+Group=play115
 ExecStart=/usr/bin/python3 /opt/play115-proxy.py
 Restart=unless-stopped
+# systemd 加固（play115 只读 cookie、转发流，不需要写文件系统）
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
 [Install]
 WantedBy=multi-user.target
