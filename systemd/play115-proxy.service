@@ -2,8 +2,11 @@
 Description=play115 local 115 direct-link resolver
 After=network.target
 [Service]
-# 只监听局域网 IP，不要绑公网；PLAY115_BIND 改成你机器的局域网 IP
-Environment=PLAY115_BIND=192.168.1.10
+# 默认只监听本机 127.0.0.1（安全默认，局域网其它设备连不上）。
+# 要局域网播放：改成你机器的局域网 IP（如 192.168.1.10），并且
+# 必须同时按下面说明设 PLAY115_TOKEN——绑局域网 IP 又不设 token，
+# 等于局域网里任何人凭 pickcode 都能播你 115 账号里的文件。
+Environment=PLAY115_BIND=127.0.0.1
 # 鉴权（强烈建议）：设 PLAY115_TOKEN 后请求必须带 token。STRM 是纯 URL、
 # 带不了 header，所以生成 STRM 时要在 URL 后加 ?token=<你的token>
 # （已生成的旧 STRM 没带 token 会 401，需重新生成）；非 STRM 客户端也
@@ -19,7 +22,7 @@ Environment=PLAY115_BIND=192.168.1.10
 User=play115
 Group=play115
 ExecStart=/usr/bin/python3 /opt/play115-proxy.py
-Restart=unless-stopped
+Restart=on-failure
 # systemd 加固（play115 只读 cookie、转发流，不需要写文件系统）
 NoNewPrivileges=true
 ProtectSystem=strict

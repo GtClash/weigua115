@@ -91,22 +91,33 @@ def _jf_connect(db_path):
 
 def jf_items(base, db_path):
     """Temp ApiKey via DB insert -> GET items -> delete key -> verify 0.
-    Stale validate115-temp keys from a crashed run are cleaned first
-    (a leaked temp key is a live Jellyfin credential)."""
+
+    The key name carries a random suffix and cleanup deletes only this
+    run's token, so concurrent validator runs never delete each other's
+    key. Only stale keys older than 24h (left by a crashed run; a leaked
+    temp key is a live Jellyfin credential) are cleaned up front.
+    Requests use a no-proxy opener: the temp key must never travel
+    through an environment HTTP(S)_PROXY.
+    """
     token = secrets.token_hex(32)
+    key_name = "validate115-temp-" + secrets.token_hex(4)
     now = time.strftime("%Y-%m-%d %H:%M:%S")
+    stale_before = time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 86400))
     con = _jf_connect(db_path)
     try:
         stale = con.execute(
-            "DELETE FROM ApiKeys WHERE Name='validate115-temp'").rowcount
+            "DELETE FROM ApiKeys WHERE Name LIKE 'validate115-temp%' "
+            "AND DateCreated < ?", (stale_before,)).rowcount
         if stale:
             print(f"WARN cleaned {stale} stale validate115-temp ApiKey(s)",
                   file=sys.stderr)
         con.execute("INSERT INTO ApiKeys (DateCreated, DateLastActivity, Name, AccessToken) VALUES (?,?,?,?)",
-                    (now, now, "validate115-temp", token))
+                    (now, now, key_name, token))
         con.commit()
     finally:
         con.close()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         items, start, total = [], 0, None
         while True:
@@ -116,7 +127,7 @@ def jf_items(base, db_path):
                 "Limit": "1000", "StartIndex": str(start)})
             req = urllib.request.Request(base + "/Items?" + q,
                                          headers={"Authorization": f'MediaBrowser Token="{token}"'})
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with opener.open(req, timeout=120) as r:
                 data = json.load(r)
             page = data.get("Items", [])
             items += page
@@ -128,30 +139,33 @@ def jf_items(base, db_path):
             raise RuntimeError(f"Jellyfin items incomplete {len(items)}/{total}")
         return items
     finally:
-        # Delete this run's key (by token and name) and verify; retry
-        # once, then warn loudly -- never leave it silently behind.
+        # Delete only this run's key (matched by its unique token, so a
+        # concurrent run's key is untouched) and verify; retry once.
+        # If it still cannot be removed, raise: a leaked temp key is a
+        # live credential, so the run must FAIL, not report success.
+        left, last_err = -1, None
         for attempt in (1, 2):
-            left = -1
             try:
                 con = _jf_connect(db_path)
                 try:
                     con.execute(
-                        "DELETE FROM ApiKeys WHERE AccessToken=? OR Name='validate115-temp'",
-                        (token,))
+                        "DELETE FROM ApiKeys WHERE AccessToken=?", (token,))
                     con.commit()
                     left = con.execute(
-                        "SELECT COUNT(*) FROM ApiKeys WHERE AccessToken=? OR Name='validate115-temp'",
+                        "SELECT COUNT(*) FROM ApiKeys WHERE AccessToken=?",
                         (token,)).fetchone()[0]
                 finally:
                     con.close()
             except Exception as e:
+                last_err = e
                 print("WARN temp ApiKey delete failed", attempt, e, file=sys.stderr)
             if left == 0:
                 break
-            if attempt == 2:
-                print("WARN temp ApiKey still present after delete; "
-                      "revoke validate115-temp in Jellyfin dashboard",
-                      file=sys.stderr)
+        if left != 0:
+            raise RuntimeError(
+                f"temp ApiKey {key_name} could not be deleted "
+                f"(left={left}, error={last_err}); revoke it in the "
+                "Jellyfin dashboard")
 
 def main():
     ap = argparse.ArgumentParser()

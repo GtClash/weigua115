@@ -88,11 +88,13 @@ play115，play115 解析出 115 直链后把视频流转发给客户端。所以
    顺手在路由器里核对：关掉 UPnP 自动端口映射、确认没有把
    8096（Jellyfin）/12366（play115）做端口转发到公网。⚠️ 家里开了
    IPv6 的还要查 IPv6 入站防火墙：IPv6 是全球地址、没有 NAT 遮挡，
-   路由器/光猫 IPv6 防火墙若放行入站，8096/12366 可能直接暴露在
-   公网上（play115 默认无鉴权；即使设了 `PLAY115_TOKEN`，token 也
-   只是写在 STRM 的 URL 里，暴露仍等于公开直链，见第 6 步）。
+   路由器/光猫 IPv6 防火墙若放行入站，8096（Jellyfin 可能监听
+   IPv6）可能直接暴露在公网上。play115 本身只监听 IPv4
+   （`PLAY115_BIND` 是 IPv4 地址），12366 不会经 IPv6 直接暴露；
+   但 8096 暴露同样危险（即使设了 `PLAY115_TOKEN`，token 也
+   只是写在 STRM 的 URL 里，拿到 STRM 仍等于公开直链，见第 6 步）。
    确认 IPv6 入站默认
-   拒绝、没有给这两台机器开 IPv6 端口放行；本方案不需要 IPv6 入站。
+   拒绝、没有给这台机器开 IPv6 端口放行；本方案不需要 IPv6 入站。
 4. **TMDB 账号 + API Key**（免费，见第 3 步）。
 5. 能访问 TMDB 的网络：`api.themoviedb.org`、`image.tmdb.org` 在国内
    通常需要代理。115 请求则必须直连（走代理易触发风控），本方案两者
@@ -655,9 +657,10 @@ sudo chmod 600 /opt/play115-cookie.json
 # User=play115 与上面建的专用用户一致，改路径/用户同步改 unit）：
 grep -E 'ExecStart|User|WorkingDirectory|PLAY115_BIND|PLAY115_TOKEN|EnvironmentFile' systemd/play115-proxy.service
 sudo cp systemd/play115-proxy.service /etc/systemd/system/
-# play115 代码默认只监听 127.0.0.1；编辑 unit 里的
+# play115 代码与示例 unit 默认只监听 127.0.0.1；编辑 unit 里的
 # PLAY115_BIND 为你机器的局域网 IP 才对外提供服务（只监听局域网，
-# 绝不要把 12366 端口映射到公网——等于把你的 115 直链公开）。
+# 绝不要把 12366 端口映射到公网——等于把你的 115 直链公开），
+# 绑局域网 IP 时必须同时设 token（见下）。
 # token 鉴权强烈建议一并打开，做法见下面「token 鉴权」一小节；
 # 未设 PLAY115_TOKEN 时服务无鉴权、启动日志会打 WARNING，
 # 只允许在完全可信的局域网里这样跑。
